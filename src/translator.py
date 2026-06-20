@@ -1,67 +1,93 @@
-"""階段 4（改版）：行程內 LLM 翻譯。
+"""階段 4（改版三）：行程外 llama.cpp 翻譯（獨立 CUDA context）。
 
-改用 transformers 在「同一個 Python 行程 / 同一個 CUDA context」內直接載入翻譯模型，
-不再透過外部 LM Studio —— 這樣 ASR 與翻譯由我們嚴格序列化，避免跨行程 GPU deadlock。
+對外只暴露 get_translator() -> translate(src) -> str，介面與先前相容（main.py 不需改）。
 
-模型：huihui-ai/Huihui-HY-MT1.5-1.8B-abliterated
-（Hunyuan-MT 家族專用機器翻譯的 abliterated/去審查版，36 語；日→繁中準確，且不會對露骨原文拒答或消毒化）。
+為何改為「獨立子行程」：Qwen3-ASR(PyTorch/CUDA) 與 llama.cpp(CUDA) 在同一行程內各自實際執行
+GPU 運算時會互相破壞 CUDA 狀態（ASR 慢約 40 倍、翻譯輸出亂碼「/////」）。把 llama.cpp 拆到
+translate_worker.py 這個獨立子行程，各自擁有乾淨、獨立的 CUDA context；主行程只留 PyTorch-ASR。
+上層單一 worker 嚴格序列化呼叫（同一時間只有一邊在算），兩邊互不干擾。詳見 translate_worker.py。
 """
-import re
+import json
+import os
+import subprocess
+import sys
+import threading
 
-import torch
-
-MODEL_ID = "huihui-ai/Huihui-HY-MT1.5-1.8B-abliterated"
-TARGET_LANG = "繁体中文"
-
-
-def _build_prompt(src: str) -> str:
-    return f"将以下文本翻译为{TARGET_LANG}，注意只需要输出翻译后的结果，不要额外解释：{src}"
+WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "translate_worker.py")
 
 
-def clean(text: str) -> str:
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
-    text = re.sub(r"^(譯文|翻譯|中文|译文)[：:]\s*", "", text.strip())
-    return text.strip().strip("「」\"'")
+def get_translator(tier: str = None):
+    """啟動翻譯子行程並回傳 translate(src) -> str；模型常駐子行程，由呼叫端序列化使用。
 
-
-def get_translator():
-    """回傳 translate(src) -> str。模型常駐 GPU，由呼叫端序列化使用。"""
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(MODEL_ID, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID,
-        dtype=torch.bfloat16,
-        device_map="cuda:0",
-        trust_remote_code=True,
+    可用 tier 指定子行程的模型分級（low/high）；回傳的 translate 物件帶有 .proc（子行程，
+    供切換模型時關閉）與 .close()。"""
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    env = {**os.environ}
+    if tier:
+        env["MODEL_TIER"] = tier.strip().lower()
+    proc = subprocess.Popen(
+        [sys.executable, "-u", WORKER],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,  # llama.cpp 的載入訊息丟掉，stdout 只走 JSON 協定
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+        env=env,
+        creationflags=creationflags,
     )
-    model.eval()
 
-    @torch.inference_mode()
+    # 等待子行程載入模型完成（讀到 __READY__）。同時略過 llama.cpp 可能寫到 stdout 的雜訊行。
+    while True:
+        line = proc.stdout.readline()
+        if line == "":  # EOF：子行程啟動失敗
+            print("[translator] worker failed to start", file=sys.stderr)
+            break
+        if line.strip() == "__READY__":
+            break
+
+    lock = threading.Lock()
+
     def translate(src: str) -> str:
         if not src or not src.strip():
             return ""
-        messages = [{"role": "user", "content": _build_prompt(src)}]
-        kw = dict(add_generation_prompt=True, return_tensors="pt", return_dict=True)
-        try:
-            enc = tok.apply_chat_template(messages, enable_thinking=False, **kw)
-        except TypeError:
-            # 該 tokenizer 的 chat template 不接受 enable_thinking 參數
-            enc = tok.apply_chat_template(messages, **kw)
-        # 只保留 generate() 認得的鍵（token_type_ids 會被拒絕）
-        enc = {k: enc[k].to(model.device) for k in ("input_ids", "attention_mask") if k in enc}
-        out = model.generate(
-            **enc,
-            max_new_tokens=256,
-            do_sample=True,
-            temperature=0.7,
-            top_p=0.6,
-            top_k=20,
-            repetition_penalty=1.05,
-            pad_token_id=tok.eos_token_id,
-        )
-        gen = out[0][enc["input_ids"].shape[1]:]
-        text = tok.decode(gen, skip_special_tokens=True)
-        return clean(text)
+        if proc.poll() is not None:
+            return ""  # 子行程已死
+        with lock:
+            try:
+                proc.stdin.write(json.dumps({"src": src}, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+                while True:
+                    line = proc.stdout.readline()
+                    if line == "":
+                        return ""  # 子行程結束
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue  # 略過非協定輸出（llama.cpp 雜訊）
+                    if "tgt" in obj:
+                        return obj["tgt"]
+            except (BrokenPipeError, OSError):
+                return ""
 
+    def close():
+        """關閉翻譯子行程（切換模型時用）。"""
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    translate.proc = proc
+    translate.close = close
     return translate

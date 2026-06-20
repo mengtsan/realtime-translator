@@ -8,11 +8,12 @@
 import os
 
 from PyQt6.QtCore import Qt, QUrl, QRectF
-from PyQt6.QtGui import QColor, QFont
+from PyQt6.QtGui import QActionGroup, QColor, QFont
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtMultimediaWidgets import QGraphicsVideoItem
 from PyQt6.QtWidgets import (
     QFileDialog,
+    QGraphicsDropShadowEffect,
     QGraphicsScene,
     QGraphicsTextItem,
     QGraphicsView,
@@ -167,6 +168,11 @@ class _VideoView(QGraphicsView):
         self.subtitle.setZValue(10)
         self.subtitle.setDefaultTextColor(QColor("white"))
         self.subtitle.setFont(QFont("Microsoft JhengHei", 24, QFont.Weight.Bold))
+        shadow = QGraphicsDropShadowEffect()
+        shadow.setColor(QColor(0, 0, 0, 230))
+        shadow.setBlurRadius(8)
+        shadow.setOffset(0, 0)
+        self.subtitle.setGraphicsEffect(shadow)
         self.scene.addItem(self.subtitle)
 
     def layout_scene(self):
@@ -178,8 +184,7 @@ class _VideoView(QGraphicsView):
 
     def set_text(self, text: str):
         if text:
-            html = (f'<div style="background-color: rgba(0,0,0,170); '
-                    f'padding: 6px 14px;">{text}</div>')
+            html = f'<div style="text-align:center;">{text}</div>'
             self.subtitle.setHtml(html)
         else:
             self.subtitle.setPlainText("")
@@ -283,9 +288,17 @@ class PlaylistWindow(QWidget):
                 self.list.addItem(item)
 
     def _choose_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "選擇影片資料夾")
-        if folder:
-            self.populate_folder(folder)
+        # 用非原生對話框並關閉 ShowDirsOnly，這樣瀏覽時看得到資料夾內的影片檔（原生「選資料夾」
+        # 對話框只顯示資料夾、看不到內容，選之前不知道裡面有沒有片，違反直覺）。
+        dlg = QFileDialog(self, "選擇影片資料夾（可看到資料夾內的影片）")
+        dlg.setFileMode(QFileDialog.FileMode.Directory)
+        dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+        dlg.setOption(QFileDialog.Option.ShowDirsOnly, False)
+        dlg.setNameFilter("影片檔 (*.mp4 *.mkv *.avi *.mov *.wmv *.flv *.webm *.ts *.m4v *.mpg *.mpeg)")
+        if dlg.exec():
+            folders = dlg.selectedFiles()
+            if folders:
+                self.populate_folder(folders[0])
 
     def _add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "加入影片", filter="影片檔 (*.mp4 *.mkv *.avi *.mov *.wmv *.flv *.webm *.ts *.m4v *.mpg *.mpeg)")
@@ -404,7 +417,59 @@ class PlayerWindow(QWidget):
         self.vol.valueChanged.connect(lambda v: self.audio.setVolume(v / 100))
 
         btn_gear = _icon_btn("⚙", fontsize=14)
-        btn_gear.setToolTip("設定（尚未實作）")
+        btn_gear.setToolTip("設定（辨識/翻譯模型、語言、人聲強化）")
+        self.on_switch_asr = None       # main.py 設定：callback(tier)，tier 為 "low"/"high"
+        self.on_switch_mt = None        # main.py 設定：callback(tier)
+        self.on_switch_lang = None      # main.py 設定：callback(lang)，lang 為 ""(自動)/"Japanese"…
+        self._tier_menu = QMenu(self)
+        self._asr_actions = {}
+        self._mt_actions = {}
+        self._lang_actions = {}
+
+        self._tier_menu.addSection("辨識模型（ASR）")
+        asr_group = QActionGroup(self)
+        asr_group.setExclusive(True)
+        for tier, label in (("low", "0.6B（快）"), ("high", "1.7B（準）")):
+            act = self._tier_menu.addAction(label)
+            act.setCheckable(True)
+            asr_group.addAction(act)
+            act.triggered.connect(lambda _checked=False, t=tier: self._emit_asr(t))
+            self._asr_actions[tier] = act
+        self._asr_actions["high"].setChecked(True)
+
+        self._tier_menu.addSection("翻譯模型")
+        mt_group = QActionGroup(self)
+        mt_group.setExclusive(True)
+        for tier, label in (("low", "1.8B（快）"), ("high", "7B（準）")):
+            act = self._tier_menu.addAction(label)
+            act.setCheckable(True)
+            mt_group.addAction(act)
+            act.triggered.connect(lambda _checked=False, t=tier: self._emit_mt(t))
+            self._mt_actions[tier] = act
+        self._mt_actions["high"].setChecked(True)
+
+        self._tier_menu.addSection("辨識語言（ASR）")
+        lang_group = QActionGroup(self)
+        lang_group.setExclusive(True)
+        for val, label in (("", "自動偵測"), ("Japanese", "日語"), ("Korean", "韓語"),
+                           ("English", "英語"), ("Chinese", "中文")):
+            act = self._tier_menu.addAction(label)
+            act.setCheckable(True)
+            lang_group.addAction(act)
+            act.triggered.connect(lambda _checked=False, v=val: self._emit_lang(v))
+            self._lang_actions[val] = act
+        self._lang_actions[""].setChecked(True)
+
+        self._tier_menu.addSection("音訊")
+        self.on_toggle_voice = None      # main.py 設定：callback(on: bool)
+        self._voice_action = self._tier_menu.addAction("🎙 人聲強化")
+        self._voice_action.setCheckable(True)
+        self._voice_action.setChecked(True)
+        self._voice_action.triggered.connect(lambda checked: self._emit_voice(checked))
+
+        btn_gear.clicked.connect(
+            lambda: self._tier_menu.exec(btn_gear.mapToGlobal(btn_gear.rect().topLeft()))
+        )
         btn_list = _icon_btn("☰", fontsize=14)
         btn_list.setToolTip("顯示/隱藏播放清單")
         btn_list.clicked.connect(self._toggle_playlist)
@@ -470,6 +535,45 @@ class PlayerWindow(QWidget):
         self.playlist_win.setVisible(not self.playlist_win.isVisible())
         if self.playlist_win.isVisible():
             self.playlist_win.raise_()
+
+    # ---- 模型分級切換（齒輪選單，ASR 與翻譯各自獨立）----
+    def _emit_asr(self, tier: str):
+        if self.on_switch_asr:
+            self.on_switch_asr(tier)
+
+    def _emit_mt(self, tier: str):
+        if self.on_switch_mt:
+            self.on_switch_mt(tier)
+
+    def set_current_asr(self, tier: str):
+        """同步選單勾選到目前 ASR 分級（不觸發切換）。"""
+        act = self._asr_actions.get(tier)
+        if act is not None:
+            act.setChecked(True)
+
+    def set_current_mt(self, tier: str):
+        """同步選單勾選到目前翻譯分級（不觸發切換）。"""
+        act = self._mt_actions.get(tier)
+        if act is not None:
+            act.setChecked(True)
+
+    def _emit_lang(self, lang: str):
+        if self.on_switch_lang:
+            self.on_switch_lang(lang)
+
+    def set_current_lang(self, lang: str):
+        """同步選單勾選到目前 ASR 語言（""＝自動）。"""
+        act = self._lang_actions.get(lang or "")
+        if act is not None:
+            act.setChecked(True)
+
+    def _emit_voice(self, on: bool):
+        if self.on_toggle_voice:
+            self.on_toggle_voice(on)
+
+    def set_current_voice(self, on: bool):
+        """同步選單勾選到目前人聲強化狀態（不觸發切換）。"""
+        self._voice_action.setChecked(bool(on))
 
     def _play_relative(self, delta: int):
         lst = self.playlist

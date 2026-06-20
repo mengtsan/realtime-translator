@@ -33,13 +33,21 @@ from vad import VADSegmenter
 
 SR = 16000
 
+# 輕量人聲強化濾鏡（ffmpeg -af）：高通去低頻隆隆聲、低通去高頻嘶聲、afftdn 降噪、dynaudnorm 動態音量
+# 正規化（把小聲的呢喃/語氣詞拉上來）。實測：保留對白且多抓到原本漏掉的短促語音；過度降噪反而會
+# 讓真詞變形，這組是測過最穩的平衡。可用環境變數 VOICE_ENHANCE=0 預設關閉，或齒輪選單即時開關。
+VOICE_FILTER = "highpass=f=80,lowpass=f=7500,afftdn=nf=-25,dynaudnorm=f=200:g=15:p=0.7"
 
-def start_decode_proc(path: str) -> subprocess.Popen:
-    """以 Popen 啟動解碼，讓切換影片時可中止前一個尚未完成的解碼。"""
+
+def start_decode_proc(path: str, voice_enhance: bool = True) -> subprocess.Popen:
+    """以 Popen 啟動解碼，讓切換影片時可中止前一個尚未完成的解碼。voice_enhance 開啟時加人聲強化濾鏡。"""
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    cmd = ["ffmpeg", "-i", path]
+    if voice_enhance:
+        cmd += ["-af", VOICE_FILTER]
+    cmd += ["-f", "f32le", "-ac", "1", "-ar", str(SR), "-nostdin", "-y", "-"]
     return subprocess.Popen(
-        ["ffmpeg", "-i", path, "-f", "f32le", "-ac", "1", "-ar", str(SR), "-nostdin", "-y", "-"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=creationflags,
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=creationflags,
     )
 
 
@@ -73,8 +81,22 @@ class Controller:
         self.transcribe = None
         self.translate = None
         self.models_ready = threading.Event()
+        # ASR 與翻譯模型可獨立選分級（low/high）。預設取 MODEL_TIER；可用 ASR_TIER / MT_TIER 個別覆蓋。
+        _default = os.environ.get("MODEL_TIER", "high").strip().lower()
+        _default = _default if _default in ("low", "high") else "high"
+        self.asr_tier = os.environ.get("ASR_TIER", _default).strip().lower()
+        self.asr_tier = self.asr_tier if self.asr_tier in ("low", "high") else _default
+        self.mt_tier = os.environ.get("MT_TIER", _default).strip().lower()
+        self.mt_tier = self.mt_tier if self.mt_tier in ("low", "high") else _default
+        # ASR 辨識語言：None=自動偵測，或語言名（"Japanese" 等）。可由齒輪選單即時切換（免重載）。
+        self.asr_lang = os.environ.get("QWEN_LANG", "").strip() or None
+        # 人聲強化（ffmpeg 濾鏡）：預設開，VOICE_ENHANCE=0 可關。切換需重新解碼當前影片。
+        self.voice_enhance = os.environ.get("VOICE_ENHANCE", "1").strip() not in ("0", "false", "False")
+        self.switching = False                 # 是否正在切換模型（poll 會顯示提示）
 
-        self.run_stop = threading.Event()      # 目前這支 worker 的停止旗標
+        # 解碼與 worker 分開停止：切換模型時只重啟 worker、沿用已解碼的音訊緩衝，免得重解碼。
+        self.decode_stop = threading.Event()   # 停止 reader/解碼（每部影片一個）
+        self.worker_stop = threading.Event()   # 停止處理 worker（每個 worker 實例一個）
         self.subtitle_queue: "queue.Queue" = queue.Queue()
         self.progress = {"processed_sec": 0.0}
         self.seek_to = None
@@ -82,23 +104,121 @@ class Controller:
         self.shown_idx = -1
         self.buffering = False
         self.active = False                    # 是否已選定影片（含解碼中）
+        self.current_path = None               # 目前播放中的影片路徑
+        self.current_feed = None               # 目前影片的音訊緩衝（切換模型時沿用）
         self._decode_proc = None               # 目前進行中的解碼子程序（可中止）
 
         threading.Thread(target=self._load_models, daemon=True).start()
 
     def _load_models(self):
-        self.transcribe = get_asr()
-        self.translate = get_translator()
+        self.transcribe = get_asr(self.asr_tier)
+        self.translate = get_translator(self.mt_tier)
         self.models_ready.set()
+
+    # ---- 獨立切換 ASR / 翻譯模型分級（low/high）----
+    def switch_asr(self, tier: str):
+        """齒輪選單呼叫（UI 執行緒）：只重載 ASR，翻譯子行程不動。"""
+        self._switch_models(asr_tier=tier, msg="切換辨識模型中…")
+
+    def switch_mt(self, tier: str):
+        """齒輪選單呼叫（UI 執行緒）：只重啟翻譯子行程，ASR 不動。"""
+        self._switch_models(mt_tier=tier, msg="切換翻譯模型中…")
+
+    def _switch_models(self, *, asr_tier=None, mt_tier=None, msg: str):
+        if self.switching:
+            return
+        asr_tier = asr_tier if (asr_tier in ("low", "high") and asr_tier != self.asr_tier) else None
+        mt_tier = mt_tier if (mt_tier in ("low", "high") and mt_tier != self.mt_tier) else None
+        if not asr_tier and not mt_tier:
+            return
+        self.switching = True
+        # 沿用目前已解碼的音訊緩衝（不重啟解碼），回到目前位置
+        resume_feed = self.current_feed if self.active else None
+        resume_pos = self.win.position_sec() if self.active else 0.0
+        # 只停掉目前 worker（保留 reader/解碼繼續跑）；暫停播放並提示（UI 執行緒，可直接動 UI）
+        self.worker_stop.set()
+        self.worker_stop = threading.Event()
+        self.win.player.pause()
+        self.win.set_text(msg)
+        self.models_ready.clear()
+        threading.Thread(target=self._do_switch, args=(asr_tier, mt_tier, resume_feed, resume_pos), daemon=True).start()
+
+    def _do_switch(self, asr_tier, mt_tier, resume_feed, resume_pos: float):
+        # 背景執行緒：不可直接呼叫 Qt UI。只重載有變動的模型 → 必要時重啟處理。
+        if mt_tier:
+            old_translate = self.translate
+            self.translate = None
+            if old_translate is not None and hasattr(old_translate, "close"):
+                old_translate.close()
+        if asr_tier:
+            self.transcribe = None
+            try:
+                import torch
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+            self.transcribe = get_asr(asr_tier)
+            self.asr_tier = asr_tier
+        if mt_tier:
+            self.translate = get_translator(mt_tier)
+            self.mt_tier = mt_tier
+
+        if resume_feed is not None:
+            # 重置處理狀態，沿用已解碼的緩衝，從目前位置重新處理（不重設播放器來源/位置）
+            self.subtitle_queue = queue.Queue()
+            self.progress = {"processed_sec": resume_pos}
+            self.pending = []
+            self.shown_idx = -1
+            self.buffering = True          # 讓 poll 的緩衝邏輯在處理跟上後自動續播
+            self.seek_to = resume_pos
+            threading.Thread(target=self._worker, args=(resume_feed, self.worker_stop), daemon=True).start()
+
+        self.models_ready.set()
+        self.switching = False
+
+    # ---- 切換 ASR 辨識語言（即時，免重載模型）----
+    def set_language(self, lang: str):
+        """lang：""／None=自動偵測，或語言名（"Japanese" 等）。下一句起生效。"""
+        self.asr_lang = (lang or "").strip() or None
+
+    # ---- 切換人聲強化（需重新解碼當前影片，免重載模型）----
+    def set_voice_enhance(self, on: bool):
+        """齒輪選單呼叫（UI 執行緒）。換濾鏡需重新解碼，回到目前播放位置。"""
+        on = bool(on)
+        if on == self.voice_enhance:
+            return
+        self.voice_enhance = on
+        if not self.active or not self.current_path:
+            return
+        resume_pos = self.win.position_sec()
+        # 停掉舊 worker 與舊解碼（換濾鏡 → 不能沿用緩衝，需重新解碼）
+        self.worker_stop.set()
+        self.worker_stop = threading.Event()
+        self.decode_stop.set()
+        self.decode_stop = threading.Event()
+        if self._decode_proc is not None and self._decode_proc.poll() is None:
+            self._decode_proc.kill()
+        self.subtitle_queue = queue.Queue()
+        self.progress = {"processed_sec": resume_pos}
+        self.pending = []
+        self.shown_idx = -1
+        self.buffering = True          # 讓 poll 的緩衝邏輯在處理跟上後自動續播
+        self.seek_to = resume_pos
+        self.win.player.pause()
+        self.win.set_text("套用人聲強化中…" if on else "關閉人聲強化中…")
+        threading.Thread(target=self._prepare_and_run,
+                         args=(self.current_path, self.decode_stop, self.worker_stop), daemon=True).start()
 
     # ---- 切換 / 播放影片 ----
     def play_video(self, path: str):
         if not self.models_ready.is_set():
             self.win.set_text("模型載入中，請稍候…")
             return
-        # 停掉舊 worker、中止尚未完成的舊解碼、清空狀態
-        self.run_stop.set()
-        self.run_stop = threading.Event()
+        # 停掉舊 worker 與舊解碼、清空狀態
+        self.worker_stop.set()
+        self.worker_stop = threading.Event()
+        self.decode_stop.set()
+        self.decode_stop = threading.Event()
         old_proc = self._decode_proc
         if old_proc is not None and old_proc.poll() is None:
             old_proc.kill()
@@ -110,25 +230,27 @@ class Controller:
         self._ready_to_play = False
         self.seek_to = None
         self.active = True     # 立即標記「已選定影片」，避免閒置提示蓋掉解碼進度訊息
+        self.current_path = path
 
         self.win.load_video(path)
         self.win.set_text("解碼音訊中…")
-        threading.Thread(target=self._prepare_and_run, args=(path, self.run_stop), daemon=True).start()
+        threading.Thread(target=self._prepare_and_run, args=(path, self.decode_stop, self.worker_stop), daemon=True).start()
 
-    def _prepare_and_run(self, path: str, run_stop: threading.Event):
-        proc = start_decode_proc(path)
+    def _prepare_and_run(self, path: str, decode_stop: threading.Event, worker_stop: threading.Event):
+        proc = start_decode_proc(path, self.voice_enhance)
         self._decode_proc = proc
         feed = _AudioFeed()
-        threading.Thread(target=self._reader, args=(proc, feed, run_stop), daemon=True).start()
-        threading.Thread(target=self._worker, args=(feed, run_stop), daemon=True).start()
+        self.current_feed = feed
+        threading.Thread(target=self._reader, args=(proc, feed, decode_stop), daemon=True).start()
+        threading.Thread(target=self._worker, args=(feed, worker_stop), daemon=True).start()
         # 不必等解碼完成；播放可立即開始，worker 邊解碼邊處理（由緩衝暫停機制保持同步）
         self._ready_to_play = True
 
-    def _reader(self, proc: subprocess.Popen, feed: "_AudioFeed", run_stop: threading.Event):
+    def _reader(self, proc: subprocess.Popen, feed: "_AudioFeed", decode_stop: threading.Event):
         try:
             while True:
                 chunk = proc.stdout.read(65536)
-                if not chunk or run_stop.is_set():
+                if not chunk or decode_stop.is_set():
                     break
                 feed.append(chunk)
         finally:
@@ -144,6 +266,9 @@ class Controller:
         self.seek_to = sec
 
     def _worker(self, feed: "_AudioFeed", run_stop: threading.Event):
+        # 取用啟動當下的模型參照；切換模型會啟新 worker，舊 worker 仍用自己的舊模型直到結束。
+        transcribe = self.transcribe
+        translate = self.translate
         seg = VADSegmenter()
         block = int(SR * 0.5)
         i = 0
@@ -174,16 +299,17 @@ class Controller:
             if sentence_audio is None:
                 continue
             start_sec = seg.last_start_sec
-            src = self.transcribe(sentence_audio)
+            end_sec = seg.last_end_sec
+            src = transcribe(sentence_audio, language=self.asr_lang)
             if not src:
                 continue
             try:
-                tgt = self.translate(src)
+                tgt = translate(src)
             except Exception as e:
                 print(f"[translate skip] {type(e).__name__}", file=sys.stderr)
                 continue
             if tgt and not run_stop.is_set():
-                self.subtitle_queue.put((start_sec, tgt))
+                self.subtitle_queue.put((start_sec, end_sec, tgt))
         self.progress["processed_sec"] = float("inf")
 
 
@@ -201,13 +327,14 @@ def main():
     ctrl._ready_to_play = False
     win.on_video_selected = ctrl.play_video
 
-    HOLD_SEC = 6.0
-    LEAD_SEC = 0.3
+    LINGER_SEC = 2.5        # 語音結束後字幕續留供閱讀的秒數；超過就清空（空白段不顯示殘留字幕）
+    LEAD_SEC = 0.3          # 處理進度落後播放未達此值 → 暫停緩衝
+    RESUME_LEAD_SEC = 1.5   # 緩衝後要等處理「領先」到此值才續播（遲滯，避免一播又馬上落後）
     started_play = {"v": False}
 
     def poll():
-        # 模型就緒提示
-        if not ctrl.models_ready.is_set():
+        # 切換模型中、或模型尚未就緒：不動播放器、不更新字幕（保留當下提示文字）
+        if ctrl.switching or not ctrl.models_ready.is_set():
             return
         if autoplay and not ctrl.active and not getattr(ctrl, "_kicked", False):
             ctrl._kicked = True
@@ -240,32 +367,40 @@ def main():
             ctrl.pending.sort(key=lambda x: x[0])
 
         pos = win.position_sec()
+        processed = ctrl.progress["processed_sec"]
 
-        if ctrl.progress["processed_sec"] < pos + LEAD_SEC:
-            if not ctrl.buffering:
-                win.player.pause()
-                ctrl.buffering = True
-                win.set_text("（字幕處理中…）")
+        # 緩衝（遲滯）：處理落後就暫停；要等處理「明顯領先」才續播，避免一播又落後而抖動。
+        if ctrl.buffering:
+            if processed >= pos + RESUME_LEAD_SEC:
+                win.player.play()
+                ctrl.buffering = False
+                ctrl.shown_idx = None    # 強制下面重設字幕：清掉「字幕處理中／切換模型中」提示
+            else:
+                return                    # 仍在緩衝，保持暫停與提示
+        elif processed < pos + LEAD_SEC:
+            win.player.pause()
+            ctrl.buffering = True
+            win.set_text("（字幕處理中…）")
             return
-        elif ctrl.buffering:
-            win.player.play()
-            ctrl.buffering = False
-            ctrl.shown_idx = -1
 
+        # 找出「起始時間已到」的最後一句；只在 [start, end+LINGER] 區間內顯示，
+        # 落在空白段（或拉動進度到無對話處）就清空，不殘留前一句或提示文字。
+        # 註：shown_idx 用 None 當「強制刷新」哨兵，與 -1（已是空白）區分，否則落在空白段時
+        #     desired==-1==shown_idx 會略過 set_text，導致提示文字／舊字幕清不掉。
         idx = -1
-        for i, (start_sec, _) in enumerate(ctrl.pending):
-            if start_sec <= pos:
+        for i, item in enumerate(ctrl.pending):
+            if item[0] <= pos:
                 idx = i
             else:
                 break
+        desired = -1
         if idx >= 0:
-            if idx != ctrl.shown_idx:
-                win.set_text(ctrl.pending[idx][1])
-                ctrl.shown_idx = idx
-            else:
-                start_sec = ctrl.pending[idx][0]
-                if idx + 1 >= len(ctrl.pending) and pos - start_sec > HOLD_SEC:
-                    win.set_text("")
+            start_sec, end_sec, _ = ctrl.pending[idx]
+            if pos <= end_sec + LINGER_SEC:
+                desired = idx
+        if desired != ctrl.shown_idx:
+            win.set_text(ctrl.pending[desired][2] if desired >= 0 else "")
+            ctrl.shown_idx = desired
 
     # 切換影片時，poll 需重置 started_play
     def on_select(path):
@@ -275,8 +410,18 @@ def main():
 
     def on_seek(sec):
         ctrl.request_seek(sec)
-        ctrl.shown_idx = -1   # 重新評估該位置要顯示哪句字幕
+        ctrl.shown_idx = None   # 強制刷新：拉到空白處也會清掉舊字幕（None=哨兵，非 -1）
     win.on_seek = on_seek
+
+    # 齒輪選單：獨立切換 ASR / 翻譯模型分級、ASR 辨識語言、人聲強化
+    win.set_current_asr(ctrl.asr_tier)
+    win.on_switch_asr = ctrl.switch_asr
+    win.set_current_mt(ctrl.mt_tier)
+    win.on_switch_mt = ctrl.switch_mt
+    win.set_current_lang(ctrl.asr_lang or "")
+    win.on_switch_lang = ctrl.set_language
+    win.set_current_voice(ctrl.voice_enhance)
+    win.on_toggle_voice = ctrl.set_voice_enhance
 
     timer = QTimer()
     timer.timeout.connect(poll)
@@ -285,7 +430,10 @@ def main():
     try:
         app.exec()
     finally:
-        ctrl.run_stop.set()
+        ctrl.worker_stop.set()
+        ctrl.decode_stop.set()
+        if ctrl.translate is not None and hasattr(ctrl.translate, "close"):
+            ctrl.translate.close()
 
 
 if __name__ == "__main__":

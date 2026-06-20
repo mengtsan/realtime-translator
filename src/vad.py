@@ -14,12 +14,13 @@ class VADSegmenter:
         self.silence_samples = int(sr * silence_sec)
         # consumed：已從全域音訊流前緣丟棄的樣本數，用來推算每句在影片時間軸的位置。
         self.consumed = 0
-        # 最近一次回傳的語句，其語音開始時間（秒，相對影片開頭）。
+        # 最近一次回傳的語句，其語音開始 / 結束時間（秒，相對影片開頭）。
         self.last_start_sec = 0.0
+        self.last_end_sec = 0.0
 
     def feed(self, chunk: np.ndarray):
         """回傳一段完整語句（np.ndarray）或 None。回傳非 None 時，
-        self.last_start_sec 同步更新為該句語音在影片時間軸上的起始秒數。"""
+        self.last_start_sec / self.last_end_sec 同步更新為該句語音在影片時間軸上的起訖秒數。"""
         self.buf = np.concatenate([self.buf, chunk])
         ts = get_speech_timestamps(torch.from_numpy(self.buf), _model, sampling_rate=self.sr)
         if not ts:
@@ -32,6 +33,7 @@ class VADSegmenter:
         if trailing_silence >= self.silence_samples or len(self.buf) >= self.max_samples:
             speech_start = ts[0]["start"]
             self.last_start_sec = (self.consumed + speech_start) / self.sr
+            self.last_end_sec = (self.consumed + last_end) / self.sr
             seg = self.buf[:last_end]
             self.buf = self.buf[last_end:]
             self.consumed += last_end
