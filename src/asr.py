@@ -58,6 +58,8 @@ def get_asr(tier: str = None):
         dtype=torch.bfloat16,
         device_map="cuda:0",
     )
+    # 第一次推論要暖機約 20 秒；放在載入階段先跑，否則影片開頭會卡住並漏掉字幕
+    model.transcribe(audio=(np.zeros(SAMPLE_RATE, dtype=np.float32), SAMPLE_RATE), language="Japanese")
 
     def transcribe(audio_np: np.ndarray, sr: int = SAMPLE_RATE, language=_UNSET) -> str:
         # language：未指定 → 用 QWEN_LANG 預設；可傳 None（自動偵測）或語言名（"Japanese" 等）。

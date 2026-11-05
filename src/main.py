@@ -22,6 +22,10 @@ import time
 
 sys.stdout.reconfigure(encoding="utf-8")
 
+import truststore
+
+truststore.inject_into_ssl()  # 用 Windows 憑證庫；防毒/代理檢查 HTTPS 時，模型下載才不會憑證失敗
+
 import numpy as np
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
@@ -82,12 +86,13 @@ class Controller:
         self.translate = None
         self.models_ready = threading.Event()
         # ASR 與翻譯模型可獨立選分級（low/high）。預設取 MODEL_TIER；可用 ASR_TIER / MT_TIER 個別覆蓋。
+        # 都未設定時 ASR 用 high；翻譯用 low（7B），因 30B-A3B 權重約 18GB，須自行選用。
         _default = os.environ.get("MODEL_TIER", "high").strip().lower()
         _default = _default if _default in ("low", "high") else "high"
         self.asr_tier = os.environ.get("ASR_TIER", _default).strip().lower()
         self.asr_tier = self.asr_tier if self.asr_tier in ("low", "high") else _default
-        self.mt_tier = os.environ.get("MT_TIER", _default).strip().lower()
-        self.mt_tier = self.mt_tier if self.mt_tier in ("low", "high") else _default
+        self.mt_tier = (os.environ.get("MT_TIER") or os.environ.get("MODEL_TIER") or "low").strip().lower()
+        self.mt_tier = self.mt_tier if self.mt_tier in ("low", "high") else "low"
         # ASR 辨識語言：None=自動偵測，或語言名（"Japanese" 等）。可由齒輪選單即時切換（免重載）。
         self.asr_lang = os.environ.get("QWEN_LANG", "").strip() or None
         # 人聲強化（ffmpeg 濾鏡）：預設開，VOICE_ENHANCE=0 可關。切換需重新解碼當前影片。

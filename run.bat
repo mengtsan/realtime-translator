@@ -1,11 +1,17 @@
 @echo off
-:: run.bat — 一鍵啟動即時字幕翻譯播放器
-:: 模型(ASR + 翻譯)都在行程內由 Python 直接載入，不需要任何外部後端。
+:: run.bat - start the realtime subtitle translation player.
+:: Keep this file ASCII + CRLF: cmd.exe misparses UTF-8 text in LF batch files.
 ::
-:: 用法:
-::   run.bat                 開啟目前目錄的影片清單（左側點選即播）
-::   run.bat "資料夾路徑"     開啟指定資料夾的影片清單
-::   run.bat "影片.mp4"       直接播放並翻譯指定影片
+:: Usage:
+::   run.bat                 list videos in the current directory
+::   run.bat "folder"        list videos in the given folder
+::   run.bat "video.mp4"     play and translate the given video
 
-call venv\Scripts\activate.bat
-python src\main.py %*
+set "ROOT=%~dp0"
+if not exist "%ROOT%venv\Scripts\python.exe" (
+    echo [run.bat] venv not found: %ROOT%venv
+    echo [run.bat] Run setup.bat first.
+    exit /b 1
+)
+set "PATH=%ROOT%tools\ffmpeg\bin;%PATH%"
+"%ROOT%venv\Scripts\python.exe" "%ROOT%src\main.py" %*

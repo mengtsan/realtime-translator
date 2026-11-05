@@ -440,13 +440,13 @@ class PlayerWindow(QWidget):
         self._tier_menu.addSection("翻譯模型")
         mt_group = QActionGroup(self)
         mt_group.setExclusive(True)
-        for tier, label in (("low", "1.8B（快）"), ("high", "7B（準）")):
+        for tier, label in (("low", "Hy-MT2 7B"), ("high", "Hy-MT2 30B-A3B")):
             act = self._tier_menu.addAction(label)
             act.setCheckable(True)
             mt_group.addAction(act)
             act.triggered.connect(lambda _checked=False, t=tier: self._emit_mt(t))
             self._mt_actions[tier] = act
-        self._mt_actions["high"].setChecked(True)
+        self._mt_actions["low"].setChecked(True)
 
         self._tier_menu.addSection("辨識語言（ASR）")
         lang_group = QActionGroup(self)

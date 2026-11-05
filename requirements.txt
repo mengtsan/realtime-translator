@@ -1,0 +1,10 @@
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0+cu128
+torchaudio==2.11.0+cu128
+qwen-asr
+silero-vad
+PyQt6
+numpy
+soundfile
+huggingface_hub
+truststore

@@ -12,49 +12,48 @@
 | Python | **3.12.10**（venv）| 本機無 3.11；3.12 套件支援已完整 |
 | 來源語言 | **日文/韓文/CJK** | ASR 選 Qwen3-ASR；faster-whisper 保底 |
 | 串流 ASR | **Qwen3-ASR**（行程內 transformers，分 low/high 兩級，見下）| CJK 準確；1.7B 單獨實測 40s 片段 15 句、9.9s 跑完 |
-| 翻譯模型 | **huihui-ai/Huihui-HY-MT1.5**（llama.cpp，GGUF，分 low/high 兩級，見下）| Hunyuan-MT 家族專用機器翻譯的 abliterated 版；日→繁中準確、不拒答/不消毒露骨原文 |
-| 執行方式 | **ASR=主行程 transformers；翻譯=獨立子行程 llama.cpp（各自獨立 CUDA context）**，單一 worker 嚴格序列化 | 同行程雙 CUDA runtime 會互相破壞，必須拆行程——見下方「PyTorch-ASR + llama.cpp 同行程衝突」 |
+| 翻譯模型 | **tencent/Hy-MT2**（專案內建 llama-server，GGUF，分 low/high 兩級，見下）| 騰訊官方翻譯模型，支援日/韓→繁中；非 abliterated 版，露骨原文可能被拒答或淡化 |
+| 執行方式 | **ASR=主行程 transformers；翻譯=獨立子行程 llama-server（各自獨立 CUDA context）**，單一 worker 嚴格序列化 | 同行程雙 CUDA runtime 會互相破壞，必須拆行程——見下方「PyTorch-ASR + llama.cpp 同行程衝突」 |
 
 ## 模型分級（ASR 與翻譯可獨立選）
 
 ASR 與翻譯各有 low/high 兩級，**可獨立搭配**（例如 ASR 用 high 求準、翻譯用 low 求快）：
 
-| Tier | ASR（行程內 transformers） | 翻譯（GGUF，i1-Q4_K_M，子行程 llama.cpp） |
+| Tier | ASR（行程內 transformers） | 翻譯（GGUF，Q4_K_M，子行程 llama.cpp） |
 |---|---|---|
-| `low` | [Qwen/Qwen3-ASR-0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) | [mradermacher/Huihui-HY-MT1.5-1.8B-abliterated-i1-GGUF](https://huggingface.co/mradermacher/Huihui-HY-MT1.5-1.8B-abliterated-i1-GGUF) |
-| `high`（預設） | [Qwen/Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) | [mradermacher/Huihui-HY-MT1.5-7B-abliterated-i1-GGUF](https://huggingface.co/mradermacher/Huihui-HY-MT1.5-7B-abliterated-i1-GGUF) |
+| `low` | [Qwen/Qwen3-ASR-0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) | [tencent/Hy-MT2-7B-GGUF](https://huggingface.co/tencent/Hy-MT2-7B-GGUF)（翻譯預設，約 4.6GB） |
+| `high` | [Qwen/Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B)（ASR 預設） | [tencent/Hy-MT2-30B-A3B-GGUF](https://huggingface.co/tencent/Hy-MT2-30B-A3B-GGUF)（約 18.2GB） |
+
+未設定環境變數時，ASR 預設 `high`、翻譯預設 `low`。30B-A3B 權重較大，使用前請先關閉其他占用 VRAM 的程式。
 
 兩種切法：
 
-- **執行中切換（UI）**：點控制列右下角的 **⚙ 齒輪鈕**，「辨識模型(ASR)」與「翻譯模型」各一組（0.6B/1.7B、1.8B/7B），分開選。切 ASR 只重載 ASR、切翻譯只重啟翻譯子行程，**保留目前播放位置**、沿用已解碼音訊、不重新解碼。
+- **執行中切換（UI）**：點控制列右下角的 **⚙ 齒輪鈕**，「辨識模型(ASR)」與「翻譯模型」各一組（0.6B/1.7B、Hy-MT2 7B/30B-A3B），分開選。切 ASR 只重載 ASR、切翻譯只重啟翻譯子行程，**保留目前播放位置**、沿用已解碼音訊、不重新解碼。
 - **啟動時指定（環境變數）**：`MODEL_TIER=low|high` 同時設兩者預設；或 `ASR_TIER` / `MT_TIER` 個別覆蓋。齒輪選單會同步勾選目前分級。
 
   ```
   set ASR_TIER=high
-  set MT_TIER=low
+  set MT_TIER=high
   run.bat "影片.mp4"
   ```
 
-翻譯模型透過 `llama_cpp.Llama.from_pretrained()` 自動下載指定的 GGUF 量化檔（imatrix Q4_K_M）並用 `n_gpu_layers=-1` 全層丟 GPU。
+翻譯模型由 `huggingface_hub` 自動下載 GGUF 量化檔（Q4_K_M），再交給專案內建的 `llama-server.exe` 載入。GPU 層數由 llama.cpp 依剩餘 VRAM 自動配置，放不下的部分留在 CPU。載入失敗的訊息寫在 `llama-server.log`。
 
-## 已安裝工具鏈
+## 安裝
 
-- ffmpeg / ffplay 8.0.1 ✅
-- PyTorch 2.11.0+cu128、transformers、silero-vad、qwen-asr、PyQt6（含 QtMultimedia）✅
-- **llama-cpp-python**（CUDA build，翻譯模型後端，跑在獨立子行程）⚠️ 需從源碼編譯：
+專案的執行環境全部放在自己的資料夾內，不依賴系統上的 Python、ffmpeg、CUDA Toolkit 或 Visual Studio。需要先有 [uv](https://docs.astral.sh/uv/getting-started/installation/) 與支援 CUDA 13.4 以上的 NVIDIA 驅動程式，然後執行一次：
 
-  ```
-  set CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8
-  set CUDACXX=%CUDA_PATH%\bin\nvcc.exe
-  set CMAKE_ARGS=-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=/DNDEBUG -DCMAKE_CXX_FLAGS=/DNDEBUG
-  set FORCE_CMAKE=1
-  venv\Scripts\python.exe -m pip install llama-cpp-python --no-cache-dir --no-binary llama-cpp-python --no-build-isolation
-  ```
-  - 需先在「VS2022 Developer Command Prompt」（或先執行 `vcvars64.bat`，並確保 `vswhere.exe` 在 PATH，否則 `cl.exe` 不會被設好）。
-  - **CUDA 工具鏈要對齊 PyTorch（cu128 → 用 CUDA 12.8 的 nvcc）**；系統若同時裝了 13.0，務必用 `CUDACXX` 指到 12.8，避免版本不一致。
-  - `CMAKE_BUILD_TYPE=Release` + `/DNDEBUG`：關閉 llama.cpp sampler 的除錯 `assert(found)`，否則罕見數值邊界會跳 MSVC 當機視窗。
-  - `CMAKE_CUDA_ARCHITECTURES=120` 對應 Blackwell（RTX 50 系列）sm_120；其他 GPU 請改成對應的 compute capability（例如 RTX 40 系是 `89`）。
-- LM Studio / Ollama：**已棄用**（曾用於翻譯後端，因 GPU deadlock 改為行程內）
+```
+setup.bat
+```
+
+`setup.bat` 會安裝：
+
+- `venv\`：Python 3.12、PyTorch 2.11.0+cu128、qwen-asr、silero-vad、PyQt6（清單在 `requirements.txt`）
+- `tools\llama.cpp\`：官方預編譯的 llama.cpp `b12125`（CUDA 13.4 版，含 CUDA runtime DLL）
+- `tools\ffmpeg\`：ffmpeg 8.0.1
+
+LM Studio / Ollama：**已棄用**（曾用於翻譯後端，因 GPU deadlock 改為行程內）。
 
 ## 啟動
 
@@ -70,7 +69,7 @@ run.bat "影片.mp4"       # 直接播放並翻譯
 影片檔 ──ffmpeg背景解碼(串流寫入緩衝)──▶ 成長中的 16k 單聲道音訊緩衝（_AudioFeed）
                               │ worker 邊解碼邊消費，不必等整檔解完
         ┌─────── 單一 worker 執行緒（嚴格序列化，同一時間只有一個 GPU 工作）───────┐
-        │  VADSegmenter 斷句 → Qwen3-ASR 轉錄 → Hy-MT1.5 翻譯（每句帶影片時間戳）   │
+        │  VADSegmenter 斷句 → Qwen3-ASR 轉錄 → Hy-MT2 翻譯（每句帶影片時間戳）     │
         └──────────────────────────────────────────────────────────────────────┘
                               │ subtitle_queue: (start_sec, 譯文)
                               ▼
@@ -102,7 +101,7 @@ run.bat "影片.mp4"       # 直接播放並翻譯
 7. **PyTorch-ASR + llama.cpp 同行程衝突（換成 GGUF 翻譯後的大坑）**：把翻譯從 transformers 換成 llama.cpp(GGUF) 後，只要 ASR 與翻譯在**同一個 Python 行程**內各自實際跑 GPU，就會互相破壞 CUDA 狀態——一直卡在「字幕處理中」。
    - 逐層隔離實測（high tier）：llama.cpp 單獨跑 0.5s 正常；ASR 單獨跑 0.2s 正常；**兩者同行程交替跑 → ASR 變 15~20s（慢 ~40 倍）、翻譯輸出變亂碼「`/////`」**。
    - 排除過：VRAM 充足（僅用 6GB/24GB）、CUDA 版本一致（重編 llama.cpp 對齊 PyTorch 的 cu128）、關閉 CUDA graphs——**都無效**。確認是同行程雙 CUDA runtime 衝突。
-   - **解法**：翻譯拆到獨立子行程 `translate_worker.py`（只 import llama.cpp、不 import torch，擁有乾淨獨立的 CUDA context），主行程只留 PyTorch-ASR，透過 stdin/stdout JSON 協定通訊，仍由單一 worker 嚴格序列化。修正後 ASR 0.2~0.3s、翻譯 0.3~0.7s，皆正常。
+   - **解法**：翻譯拆到獨立子行程（擁有乾淨獨立的 CUDA context），主行程只留 PyTorch-ASR，仍由單一 worker 嚴格序列化。修正後 ASR 0.2~0.3s、翻譯 0.3~0.7s，皆正常。目前的子行程是專案內建的 `llama-server.exe`，由 `translator.py` 管理，透過本機 HTTP 通訊。
    - （附帶）`asr.py` 的 `is_speech_text()`：濾掉 ASR 在非語音段幻覺出的純標點/符號串（`/////`、`……` 等），避免雜訊字幕。
 8. **高階模型「漏掉整段」其實是語言自動偵測失敗**：1.7B ASR 在 `language=None`（自動偵測）下，遇到**短促語氣詞/呻吟**（うん、あ、ふふふ…）會偵測失敗回傳空字串；0.6B 則照樣輸出，所以看起來反而高階漏更多。
    - 實測（某段 8 句）：自動偵測高階只辨識到 **1/8**；強制 `Japanese` → **8/8** 全救回。
@@ -122,7 +121,7 @@ run.bat "影片.mp4"       # 直接播放並翻譯
 - `asr.py` 的 `is_speech_text()`：濾掉 ASR 在非語音段（呼吸聲、環境音、配樂等）幻覺出的純標點/符號串（如 `/////`、`……`、單一字元重複），這類輸出不翻譯也不顯示；真正的語音（含假名語氣詞如「あっ」）保留。
 - 環境變數 `MODEL_TIER=low|high`（兩者預設）／`ASR_TIER`、`MT_TIER`（個別覆蓋）：ASR 與翻譯模型分級可獨立選；亦可在 ⚙ 齒輪選單即時切換（見上方「模型分級」）
 - **人聲強化**（`main.py` 的 `VOICE_FILTER`）：解碼時套 ffmpeg 濾鏡 `highpass=80,lowpass=7500,afftdn=nf=-25,dynaudnorm`——去低頻隆隆/高頻嘶聲、降噪、把小聲語句音量拉上來（實測小聲語音 RMS ×3）。預設開，⚙ 齒輪選單可即時開關，或 `VOICE_ENHANCE=0` 啟動關閉。實測能多抓到原本漏掉的短促語音且不傷對白；過度降噪反而會讓真詞變形，這組是測過最穩的平衡。
-- `translator.py`：`MT_MODELS`（各 tier 的 repo/檔名）、`TARGET_LANG`、生成參數（temp/top_p/top_k）
+- `translator.py`：`MT_MODELS`（各 tier 的 repo/檔名/生成參數）、`TARGET_LANG`
 
 ## 進度
 
